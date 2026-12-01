@@ -12,6 +12,9 @@
 #pragma kernel InitializeParticleTypes
 #pragma kernel CalculateSurfaceNormals
 #pragma kernel CalculateSurfaceTension
+#pragma kernel CalculateVorticity
+#pragma kernel CalculateVorticityConfinement
+#pragma kernel ApplyXSPHViscosity
 
 // Includes
 #include "./FluidMaths3D.hlsl"
@@ -26,6 +29,7 @@ RWStructuredBuffer<float3> PredictedPositions;
 RWStructuredBuffer<float3> Velocities;
 RWStructuredBuffer<float2> Densities; // Density, Near Density
 RWStructuredBuffer<float3> SurfaceNormals; // Akinci et al, 2012 color field gradient; only valid for fluid particles
+RWStructuredBuffer<float3> Vorticity; // Monaghan, 1992 vorticity estimate (eq 15); only valid for fluid particles
 RWStructuredBuffer<uint> ParticleTypes; // 0 = fluid, 1 = fixed boundary; reordered with positions
 
 // Spatial hashing
@@ -48,6 +52,10 @@ const float taitB; // Tait pressure constant: targetDensity * speedOfSound^2 / s
 const float nearPressureMultiplier;
 const float viscosityStrength;
 const float cohesionStrength; // alpha: Akinci et al, 2012 surface tension (cohesion + curvature) strength
+const float vorticityStrength; // epsilon: vorticity confinement strength
+const float xsphStrength; // c: XSPH viscosity blend factor (Schechter and Bridson, 2012)
+const float maxSpeed; // Safety-valve speed clamp; bounds how far a single-step force spike can run away
+const float hardBoundaryCollisionDamping; // Last-resort damped bounce off the domain box, used only if a particle tunnels through the soft boundary-particle repulsion
 const float edgeForce;
 const float edgeForceDst;
 const float3 boundsSize;
@@ -351,6 +359,12 @@ void CalculatePressureForce(uint3 id : SV_DispatchThreadID)
     float pressure = PressureFromDensity(density);
     float nearPressure = NearPressureFromDensity(densityNear);
     float3 acceleration = 0; // a = F / m. All formulas below accumulate acceleration directly rather than force to avoid wasting compute by multipling and dividing particleMass
+    // Boundary repulsion is accumulated separately so the *combined* contribution from every overlapping
+    // boundary sample can be clamped once below, rather than only clamping each pairwise contribution
+    // (BoundaryRepulsion's own cap). Without this, many simultaneously-overlapping boundary neighbours -
+    // e.g. when a fast-moving particle tunnels into the boundary layer stack - can each independently hit
+    // their per-pair cap and still sum to an unbounded net acceleration.
+    float3 boundaryAcceleration = 0;
     float3 velocity = Velocities[id.x];
 
     float3 pos = PredictedPositions[id.x];
@@ -392,7 +406,7 @@ void CalculatePressureForce(uint3 id : SV_DispatchThreadID)
             if (boundaryNeighbour)
             {
                 // boundary repulsion was formulated as a force, so divide by particle mass to get acceleration.
-                acceleration += BoundaryRepulsion(pos, neighbourPos, sqrt(sqrDstToNeighbour)) / particleMass;
+                boundaryAcceleration += BoundaryRepulsion(pos, neighbourPos, sqrt(sqrDstToNeighbour)) / particleMass;
             }
 
             // Skip if not within radius
@@ -433,6 +447,17 @@ void CalculatePressureForce(uint3 id : SV_DispatchThreadID)
             }
         }
     }
+
+    // Clamp the combined boundary repulsion contribution to the same per-pair cap used inside BoundaryRepulsion,
+    // so overlapping boundary samples (e.g. a particle that has tunnelled into the boundary layer stack) cannot
+    // stack their individually-capped forces into an unbounded net acceleration.
+    float boundaryAccelerationMagnitude = length(boundaryAcceleration);
+    float maxBoundaryAcceleration = boundaryRepulsionMaxForce / particleMass;
+    if (boundaryAccelerationMagnitude > maxBoundaryAcceleration)
+    {
+        boundaryAcceleration *= maxBoundaryAcceleration / boundaryAccelerationMagnitude;
+    }
+    acceleration += boundaryAcceleration;
 
     //float3 acceleration = acceleration / particleMass; One particleMass is omitted from the acceleration calculation to skip this step - technically
     // the acceleration value is already acceleration
@@ -545,7 +570,7 @@ void CalculateViscosity(uint3 id : SV_DispatchThreadID)
             if (sqrDstToNeighbour > sqrRadius)
                 continue;
 
-            // Calculate viscosity
+            // Calculate viscosity (XSPH)
             float dst = sqrt(sqrDstToNeighbour);
             float3 neighbourVelocity = Velocities[neighbourIndex];
             float densityNeighbour = Densities[neighbourIndex][0];
@@ -564,8 +589,22 @@ void UpdatePositions(uint3 id : SV_DispatchThreadID)
         return;
 
     float3 vel = Velocities[id.x];
+
+    // Bound speed so that a force spike (e.g. from boundary tunnelling) cannot
+    // diverge to Inf/NaN over subsequent steps. maxSpeed <= 0 means the clamp is disabled.
+    float speed = length(vel);
+    if (maxSpeed > 0 && speed > maxSpeed)
+    {
+        vel *= maxSpeed / speed;
+    }
+
     float3 pos = Positions[id.x];
     pos += vel * deltaTime;
+
+    // Last-resort hard backstop against the domain box: the soft boundary-particle repulsion is the primary
+    // containment mechanism, but a sufficiently fast particle can still tunnel through it in a single step.
+    // This guarantees particles can never permanently leave the simulation bounds even if that happens.
+    ResolveCollisions(pos, vel, hardBoundaryCollisionDamping);
 
     // Write results
     Positions[id.x] = pos;
@@ -847,4 +886,210 @@ void CalculateSurfaceTension(uint3 id : SV_DispatchThreadID)
     }
 
     Velocities[id.x] += acceleration * cohesionStrength * deltaTime;
+}
+
+// Monaghan, 1992 vorticity estimator (eq 15): omega_i = sum_j v_ij x grad_pj W(p_i-p_j,h), where v_ij = v_j - v_i.
+// Must run in its own pass (after pressure/viscosity/surface tension have finalized this step's velocity, and
+// before CalculateVorticityConfinement) since every particle's omega must be complete before the confinement
+// pass reads its neighbours' omega; fluid-fluid only, as boundary samples have no meaningful velocity/vorticity.
+[numthreads(ThreadGroupSize, 1, 1)]
+void CalculateVorticity(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= numParticles)
+        return;
+    if (IsBoundary(id.x))
+    {
+        Vorticity[id.x] = 0;
+        return;
+    }
+
+    float3 pos = PredictedPositions[id.x];
+    float3 velocity = Velocities[id.x];
+    int3 originCell = GetCell3D(pos, smoothingRadius);
+    float sqrRadius = smoothingRadius * smoothingRadius;
+
+    float3 vorticity = 0;
+
+    // Neighbour search
+    for (int i = 0; i < 27; i++)
+    {
+        int3 neighbourCell = originCell + offsets3D[i];
+        uint hash = HashCell3D(neighbourCell);
+        uint key = KeyFromHash(hash, numParticles);
+        uint currIndex = SpatialOffsets[key];
+
+        while (currIndex < numParticles)
+        {
+            uint neighbourIndex = currIndex;
+            currIndex++;
+
+            uint neighbourKey = SpatialKeys[neighbourIndex];
+            // Exit if no longer looking at correct bin
+            if (neighbourKey != key)
+                break;
+
+            // Skip if looking at self or at a fixed boundary sample
+            if (neighbourIndex == id.x || IsBoundary(neighbourIndex))
+                continue;
+
+            float3 neighbourPos = PredictedPositions[neighbourIndex];
+            // Different cells can share a hash key; visit each sample only in its actual cell.
+            if (any(GetCell3D(neighbourPos, smoothingRadius) != neighbourCell)) continue;
+            float3 offsetToNeighbour = neighbourPos - pos;
+            float sqrDstToNeighbour = dot(offsetToNeighbour, offsetToNeighbour);
+
+            // Skip if not within radius
+            if (sqrDstToNeighbour > sqrRadius)
+                continue;
+
+            float dstToNeighbour = sqrt(sqrDstToNeighbour);
+            float3 dirToNeighbour = dstToNeighbour > 0 ? offsetToNeighbour / dstToNeighbour : float3(0, 1, 0);
+            float3 gradW = dirToNeighbour * DerivativeSpikyPow3(dstToNeighbour, smoothingRadius);
+
+            // v_ij = v_j - v_i
+            float3 relativeVelocity = Velocities[neighbourIndex] - velocity;
+            vorticity += cross(relativeVelocity, gradW);
+        }
+    }
+
+    Vorticity[id.x] = vorticity;
+}
+
+// Vorticity confinement corrective force (eq 16): f_vorticity = epsilon * (N x omega_i), where N = eta / |eta| and
+// eta = grad|omega|_i. Eta is estimated here as a density-weighted SPH gradient of the (unnormalized) vorticity
+// magnitude field, using the same m_j/rho_j weighting as CalculateSurfaceNormals' color field gradient. Only
+// dispatched (from FluidSim.cs) while vorticityStrength (epsilon) is non-zero, and must run after CalculateVorticity
+// has finished for every particle, since each particle's eta reads its neighbours' omega.
+[numthreads(ThreadGroupSize, 1, 1)]
+void CalculateVorticityConfinement(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= numParticles)
+        return;
+    if (IsBoundary(id.x))
+        return;
+    if (vorticityStrength == 0)
+        return;
+
+    float3 pos = PredictedPositions[id.x];
+    float3 omega = Vorticity[id.x];
+    int3 originCell = GetCell3D(pos, smoothingRadius);
+    float sqrRadius = smoothingRadius * smoothingRadius;
+
+    float3 eta = 0;
+
+    // Neighbour search
+    for (int i = 0; i < 27; i++)
+    {
+        int3 neighbourCell = originCell + offsets3D[i];
+        uint hash = HashCell3D(neighbourCell);
+        uint key = KeyFromHash(hash, numParticles);
+        uint currIndex = SpatialOffsets[key];
+
+        while (currIndex < numParticles)
+        {
+            uint neighbourIndex = currIndex;
+            currIndex++;
+
+            uint neighbourKey = SpatialKeys[neighbourIndex];
+            // Exit if no longer looking at correct bin
+            if (neighbourKey != key)
+                break;
+
+            // Skip if looking at self or at a fixed boundary sample
+            if (neighbourIndex == id.x || IsBoundary(neighbourIndex))
+                continue;
+
+            float3 neighbourPos = PredictedPositions[neighbourIndex];
+            // Different cells can share a hash key; visit each sample only in its actual cell.
+            if (any(GetCell3D(neighbourPos, smoothingRadius) != neighbourCell)) continue;
+            float3 offsetToNeighbour = neighbourPos - pos;
+            float sqrDstToNeighbour = dot(offsetToNeighbour, offsetToNeighbour);
+
+            // Skip if not within radius
+            if (sqrDstToNeighbour > sqrRadius)
+                continue;
+
+            float dstToNeighbour = sqrt(sqrDstToNeighbour);
+            float3 dirToNeighbour = dstToNeighbour > 0 ? offsetToNeighbour / dstToNeighbour : float3(0, 1, 0);
+            float3 gradW = dirToNeighbour * DerivativeSpikyPow3(dstToNeighbour, smoothingRadius);
+
+            float densityNeighbour = Densities[neighbourIndex][0];
+            float neighbourVorticityMagnitude = length(Vorticity[neighbourIndex]);
+            eta += (neighbourVorticityMagnitude / densityNeighbour) * gradW;
+        }
+    }
+
+    // particleMass is a uniform per-particle constant, so factor it out of the sum once
+    eta *= particleMass;
+
+    float etaLength = length(eta);
+    if (etaLength > 1e-6)
+    {
+        float3 N = eta / etaLength;
+        Velocities[id.x] += vorticityStrength * cross(N, omega) * deltaTime;
+    }
+}
+
+// XSPH viscosity (Schechter and Bridson, 2012, eq 17): v_i_new = v_i + c * sum_j v_ij * W(p_i-p_j,h), where
+// v_ij = v_j - v_i. This directly blends velocity with neighbours (no deltaTime factor) rather than applying
+// a force, so it is intentionally kept separate from the force-based Muller et al, 2003 CalculateViscosity kernel.
+// Only dispatched (from FluidSim.cs) while xsphStrength (c) is non-zero.
+[numthreads(ThreadGroupSize, 1, 1)]
+void ApplyXSPHViscosity(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= numParticles)
+        return;
+    if (IsBoundary(id.x))
+        return;
+    if (xsphStrength == 0)
+        return;
+
+    float3 pos = PredictedPositions[id.x];
+    float3 velocity = Velocities[id.x];
+    int3 originCell = GetCell3D(pos, smoothingRadius);
+    float sqrRadius = smoothingRadius * smoothingRadius;
+
+    float3 velocitySmoothing = 0;
+
+    // Neighbour search
+    for (int i = 0; i < 27; i++)
+    {
+        int3 neighbourCell = originCell + offsets3D[i];
+        uint hash = HashCell3D(neighbourCell);
+        uint key = KeyFromHash(hash, numParticles);
+        uint currIndex = SpatialOffsets[key];
+
+        while (currIndex < numParticles)
+        {
+            uint neighbourIndex = currIndex;
+            currIndex++;
+
+            uint neighbourKey = SpatialKeys[neighbourIndex];
+            // Exit if no longer looking at correct bin
+            if (neighbourKey != key)
+                break;
+
+            // Skip if looking at self or at a fixed boundary sample
+            if (neighbourIndex == id.x || IsBoundary(neighbourIndex))
+                continue;
+
+            float3 neighbourPos = PredictedPositions[neighbourIndex];
+            // Different cells can share a hash key; visit each sample only in its actual cell.
+            if (any(GetCell3D(neighbourPos, smoothingRadius) != neighbourCell)) continue;
+            float3 offsetToNeighbour = neighbourPos - pos;
+            float sqrDstToNeighbour = dot(offsetToNeighbour, offsetToNeighbour);
+
+            // Skip if not within radius
+            if (sqrDstToNeighbour > sqrRadius)
+                continue;
+
+            float dstToNeighbour = sqrt(sqrDstToNeighbour);
+
+            // v_ij = v_j - v_i
+            float3 relativeVelocity = Velocities[neighbourIndex] - velocity;
+            velocitySmoothing += relativeVelocity * SpikyKernelPow3(dstToNeighbour, smoothingRadius);
+        }
+    }
+
+    Velocities[id.x] = velocity + xsphStrength * velocitySmoothing;
 }

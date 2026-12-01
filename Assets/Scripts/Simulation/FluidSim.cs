@@ -24,6 +24,8 @@ namespace Seb.Fluid.Simulation
 		public float nearPressureMultiplier = 2.15f;
 		public float viscosityStrength = 0;
 		public float cohesionStrength = 0; // alpha: Akinci et al, 2012 surface tension (cohesion + curvature) strength
+		public float vorticityStrength = 0; // epsilon: vorticity confinement strength
+		public float xsphStrength = 0; // c: XSPH viscosity blend factor (Schechter and Bridson, 2012). Typically 0.01 in Macklin & Muller, 2013
 
 		[Header("Pressure Calculation (Tait Equation of State)")]
 		[Min(1)] public float stiffness = 7; // Tait exponent (gamma)
@@ -37,6 +39,10 @@ namespace Seb.Fluid.Simulation
 		public float boundaryRepulsionExponent2 = 6;
 		[Range(0.001f, 1)] public float boundaryRepulsionMinDistanceFraction = 0.1f;
 		[Min(0.0001f)] public float boundaryRepulsionMaxForce = 1000;
+
+		[Header("Stability Safeguards")]
+		[Tooltip("Last-resort damped bounce off the domain box, used only if a particle tunnels through the soft boundary-particle repulsion above. Kept low since this should not be felt in normal operation.")]
+		[Range(0, 1)] public float hardBoundaryCollisionDamping = 0.1f;
 
 		[Header("Foam Settings")] public bool foamActive;
 		public int maxFoamParticleCount = 1000;
@@ -68,6 +74,7 @@ namespace Seb.Fluid.Simulation
 		public ComputeBuffer velocityBuffer { get; private set; }
 		public ComputeBuffer densityBuffer { get; private set; }
 		public ComputeBuffer surfaceNormalBuffer { get; private set; }
+		public ComputeBuffer vorticityBuffer { get; private set; }
 		public ComputeBuffer particleTypeBuffer { get; private set; }
 		public ComputeBuffer predictedPositionsBuffer;
 		public ComputeBuffer debugBuffer { get; private set; }
@@ -95,6 +102,13 @@ namespace Seb.Fluid.Simulation
 		const int initializeParticleTypesKernel = 11;
 		const int surfaceNormalsKernel = 12;
 		const int surfaceTensionKernel = 13;
+		const int vorticityKernel = 14;
+		const int vorticityConfinementKernel = 15;
+		const int xsphViscosityKernel = 16;
+
+		// Derives the velocity safety-valve clamp from speedOfSound, so it only engages during genuine
+		// blow-ups (e.g. boundary tunnelling) rather than clipping legitimately fast fluid motion.
+		const float maxSpeedSpeedOfSoundMultiplier = 2f;
 
 		SpatialHash spatialHash;
 
@@ -139,6 +153,7 @@ namespace Seb.Fluid.Simulation
 			velocityBuffer = CreateStructuredBuffer<float3>(numParticles);
 			densityBuffer = CreateStructuredBuffer<float2>(numParticles);
 			surfaceNormalBuffer = CreateStructuredBuffer<float3>(numParticles);
+			vorticityBuffer = CreateStructuredBuffer<float3>(numParticles);
 			particleTypeBuffer = CreateStructuredBuffer<uint>(numParticles);
 			foamBuffer = CreateStructuredBuffer<FoamParticle>(maxFoamParticleCount);
 			foamSortTargetBuffer = CreateStructuredBuffer<FoamParticle>(maxFoamParticleCount);
@@ -157,6 +172,7 @@ namespace Seb.Fluid.Simulation
 				{ velocityBuffer, "Velocities" },
 				{ densityBuffer, "Densities" },
 				{ surfaceNormalBuffer, "SurfaceNormals" },
+				{ vorticityBuffer, "Vorticity" },
 				{ particleTypeBuffer, "ParticleTypes" },
 				{ spatialHash.SpatialKeys, "SpatialKeys" },
 				{ spatialHash.SpatialOffsets, "SpatialOffsets" },
@@ -269,6 +285,39 @@ namespace Seb.Fluid.Simulation
 				predictedPositionsBuffer,
 				densityBuffer,
 				surfaceNormalBuffer,
+				velocityBuffer,
+				particleTypeBuffer,
+				spatialHash.SpatialKeys,
+				spatialHash.SpatialOffsets
+			});
+
+			// Vorticity kernel (vorticity confinement, part 1: Monaghan 1992 vorticity estimate)
+			SetBuffers(compute, vorticityKernel, bufferNameLookup, new ComputeBuffer[]
+			{
+				predictedPositionsBuffer,
+				velocityBuffer,
+				vorticityBuffer,
+				particleTypeBuffer,
+				spatialHash.SpatialKeys,
+				spatialHash.SpatialOffsets
+			});
+
+			// Vorticity confinement kernel (vorticity confinement, part 2: corrective force)
+			SetBuffers(compute, vorticityConfinementKernel, bufferNameLookup, new ComputeBuffer[]
+			{
+				predictedPositionsBuffer,
+				densityBuffer,
+				velocityBuffer,
+				vorticityBuffer,
+				particleTypeBuffer,
+				spatialHash.SpatialKeys,
+				spatialHash.SpatialOffsets
+			});
+
+			// XSPH viscosity kernel
+			SetBuffers(compute, xsphViscosityKernel, bufferNameLookup, new ComputeBuffer[]
+			{
+				predictedPositionsBuffer,
 				velocityBuffer,
 				particleTypeBuffer,
 				spatialHash.SpatialKeys,
@@ -420,6 +469,14 @@ namespace Seb.Fluid.Simulation
 				Dispatch(compute, positionBuffer.count, kernelIndex: surfaceNormalsKernel);
 				Dispatch(compute, positionBuffer.count, kernelIndex: surfaceTensionKernel);
 			}
+			if (vorticityStrength != 0)
+			{
+				// Vorticity must be computed for every particle (in its own pass) before the confinement
+				// pass, since each particle's corrective force reads its neighbours' vorticity.
+				Dispatch(compute, positionBuffer.count, kernelIndex: vorticityKernel);
+				Dispatch(compute, positionBuffer.count, kernelIndex: vorticityConfinementKernel);
+			}
+			if (xsphStrength != 0) Dispatch(compute, positionBuffer.count, kernelIndex: xsphViscosityKernel);
 			Dispatch(compute, positionBuffer.count, kernelIndex: updatePositionsKernel);
 		}
 
@@ -465,6 +522,10 @@ namespace Seb.Fluid.Simulation
 			compute.SetFloat("nearPressureMultiplier", nearPressureMultiplier);
 			compute.SetFloat("viscosityStrength", viscosityStrength);
 			compute.SetFloat("cohesionStrength", cohesionStrength);
+			compute.SetFloat("vorticityStrength", vorticityStrength);
+			compute.SetFloat("xsphStrength", xsphStrength);
+			compute.SetFloat("maxSpeed", speedOfSound * maxSpeedSpeedOfSoundMultiplier);
+			compute.SetFloat("hardBoundaryCollisionDamping", hardBoundaryCollisionDamping);
 			compute.SetVector("boundsSize", simBoundsSize);
 			compute.SetVector("centre", simBoundsCentre);
 

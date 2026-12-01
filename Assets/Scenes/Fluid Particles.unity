@@ -277,14 +277,16 @@ MonoBehaviour:
   normalTimeScale: 1
   slowTimeScale: 0.1
   maxTimestepFPS: 60
-  iterationsPerFrame: 7
+  iterationsPerFrame: 10
   gravity: -10
   smoothingRadius: 0.2
   particleMass: 1
   targetDensity: 630
   nearPressureMultiplier: 2.16
-  viscosityStrength: 0.001
-  cohesionStrength: 0.5
+  viscosityStrength: 0.01
+  cohesionStrength: 0
+  vorticityStrength: 0.001
+  xsphStrength: 0
   stiffness: 7
   speedOfSound: 20
   boundaryLayerThicknessFactor: 3
@@ -293,7 +295,8 @@ MonoBehaviour:
   boundaryRepulsionExponent1: 12
   boundaryRepulsionExponent2: 6
   boundaryRepulsionMinDistanceFraction: 0.1
-  boundaryRepulsionMaxForce: 1000
+  boundaryRepulsionMaxForce: 10
+  hardBoundaryCollisionDamping: 0.1
   foamActive: 0
   maxFoamParticleCount: 1280000
   trappedAirSpawnRate: 70
