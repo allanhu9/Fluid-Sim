@@ -277,18 +277,25 @@ MonoBehaviour:
   normalTimeScale: 1
   slowTimeScale: 0.1
   maxTimestepFPS: 60
-  iterationsPerFrame: 10
+  iterationsPerFrame: 7
+  enableAdaptiveSubstepping: 1
+  cflFactor: 0.8
+  maxIterationsPerFrame: 20
+  currentIterationsPerFrame: 0
+  currentMaxFluidSpeed: 0
+  logPerformanceStats: 0
+  performanceLogInterval: 1
   gravity: -10
   smoothingRadius: 0.2
   particleMass: 1
   targetDensity: 630
   nearPressureMultiplier: 2.16
   viscosityStrength: 0.01
-  cohesionStrength: 0
-  vorticityStrength: 0.001
+  cohesionStrength: 0.01
+  vorticityStrength: 0.01
   xsphStrength: 0
   stiffness: 7
-  speedOfSound: 20
+  speedOfSound: 10
   boundaryLayerThicknessFactor: 3
   boundaryRepulsionStrength: 1
   boundaryRepulsionRadius: 0

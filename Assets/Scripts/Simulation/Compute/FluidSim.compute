@@ -2,8 +2,10 @@
 #pragma kernel UpdateSpatialHash
 #pragma kernel Reorder
 #pragma kernel ReorderCopyBack;
+#pragma kernel CompactFluidIndices
 #pragma kernel CalculateDensities
 #pragma kernel CalculatePressureForce
+#pragma kernel SpawnFoamParticles
 #pragma kernel CalculateViscosity
 #pragma kernel UpdatePositions
 #pragma kernel UpdateDensityTexture
@@ -15,6 +17,7 @@
 #pragma kernel CalculateVorticity
 #pragma kernel CalculateVorticityConfinement
 #pragma kernel ApplyXSPHViscosity
+#pragma kernel CalculateMaxVelocity
 
 // Includes
 #include "./FluidMaths3D.hlsl"
@@ -30,7 +33,16 @@ RWStructuredBuffer<float3> Velocities;
 RWStructuredBuffer<float2> Densities; // Density, Near Density
 RWStructuredBuffer<float3> SurfaceNormals; // Akinci et al, 2012 color field gradient; only valid for fluid particles
 RWStructuredBuffer<float3> Vorticity; // Monaghan, 1992 vorticity estimate (eq 15); only valid for fluid particles
+RWStructuredBuffer<uint> MaxSpeedSqr; // Single-element CFL reduction target: bit pattern of the max squared fluid speed seen this frame
 RWStructuredBuffer<uint> ParticleTypes; // 0 = fluid, 1 = fixed boundary; reordered with positions
+
+// Compacted list of this substep's fluid particle indices (rebuilt every substep by CompactFluidIndices,
+// since the sort below reshuffles array indices). Lets per-particle fluid kernels dispatch over just
+// numFluidParticles instead of over every particle and immediately returning for boundary samples - which
+// matters because fluid and boundary particles are interleaved by the spatial sort (not grouped by type),
+// so on GPU a boundary thread sharing a warp with a fluid thread doesn't actually save any warp cycles.
+RWStructuredBuffer<uint> FluidIndices;
+RWStructuredBuffer<uint> FluidIndexCount; // Single-element atomic counter used to compact FluidIndices above
 
 // Spatial hashing
 RWStructuredBuffer<uint> SpatialKeys;
@@ -41,6 +53,7 @@ RWStructuredBuffer<float3> Debug;
 
 // Settings
 const uint numParticles; // Total fluid and boundary samples
+const uint numFluidParticles; // Count of fluid (non-boundary) samples; never changes at runtime
 const float gravity;
 const float deltaTime;
 const float simTime;
@@ -251,6 +264,28 @@ void ReorderCopyBack(uint3 id : SV_DispatchThreadID)
     ParticleTypes[id.x] = SortTarget_ParticleTypes[id.x];
 }
 
+// Rebuilds FluidIndices for this substep. Must run after the sort/reorder above (which reshuffles every
+// array index) and before any fluid-only kernel below consumes FluidIndices. Boundary particles' per-substep
+// bookkeeping that used to live in CalculateDensities' boundary branch is folded in here, since this pass
+// already visits every particle once anyway, letting CalculateDensities dispatch over fluid particles only.
+[numthreads(ThreadGroupSize, 1, 1)]
+void CompactFluidIndices(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= numParticles)
+        return;
+
+    if (IsBoundary(id.x))
+    {
+        // No boundary near-pressure term is evaluated, so near density is unused.
+        Densities[id.x] = float2(targetDensity, 0);
+        return;
+    }
+
+    uint fluidSlot;
+    InterlockedAdd(FluidIndexCount[0], 1, fluidSlot);
+    FluidIndices[fluidSlot] = id.x;
+}
+
 float2 CalculateDensitiesAtPoint(float3 pos, bool includeBoundary)
 {
     int3 originCell = GetCell3D(pos, smoothingRadius);
@@ -298,23 +333,19 @@ float2 CalculateDensitiesAtPoint(float3 pos, bool includeBoundary)
     return float2(density, nearDensity);
 }
 
+// Dispatched over numFluidParticles only, via FluidIndices (see CompactFluidIndices above); boundary
+// density bookkeeping was moved there since this kernel no longer visits boundary particles at all.
 [numthreads(ThreadGroupSize, 1, 1)]
 void CalculateDensities(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= numParticles)
+    if (id.x >= numFluidParticles)
         return;
 
-    if (IsBoundary(id.x))
-    {
-        // No boundary near-pressure term is evaluated, so near density is unused.
-        Densities[id.x] = float2(targetDensity, 0);
-        return;
-    }
-
-    float3 pos = PredictedPositions[id.x];
+    uint particleIndex = FluidIndices[id.x];
+    float3 pos = PredictedPositions[particleIndex];
     float2 densities = CalculateDensitiesAtPoint(pos, true);
 
-    Densities[id.x] = densities;
+    Densities[particleIndex] = densities;
 }
 
 // PCG (permuted congruential generator). Thanks to:
@@ -346,16 +377,14 @@ float3 CalculateOrthonormal(float3 dir)
 [numthreads(ThreadGroupSize, 1, 1)]
 void CalculatePressureForce(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= numParticles)
-        return;
-    // Must happen before the boundary early-out: after sorting, index 0 is often a boundary sample.
-    if (id.x == 0) WhiteParticleCounters[1] = 0; // Reset survivor counter
-    if (IsBoundary(id.x))
+    if (id.x >= numFluidParticles)
         return;
 
+    uint selfIndex = FluidIndices[id.x];
+
     // Calculate pressure
-    float density = Densities[id.x][0];
-    float densityNear = Densities[id.x][1];
+    float density = Densities[selfIndex][0];
+    float densityNear = Densities[selfIndex][1];
     float pressure = PressureFromDensity(density);
     float nearPressure = NearPressureFromDensity(densityNear);
     float3 acceleration = 0; // a = F / m. All formulas below accumulate acceleration directly rather than force to avoid wasting compute by multipling and dividing particleMass
@@ -365,9 +394,9 @@ void CalculatePressureForce(uint3 id : SV_DispatchThreadID)
     // e.g. when a fast-moving particle tunnels into the boundary layer stack - can each independently hit
     // their per-pair cap and still sum to an unbounded net acceleration.
     float3 boundaryAcceleration = 0;
-    float3 velocity = Velocities[id.x];
+    float3 velocity = Velocities[selfIndex];
 
-    float3 pos = PredictedPositions[id.x];
+    float3 pos = PredictedPositions[selfIndex];
     int3 originCell = GetCell3D(pos, smoothingRadius);
     float sqrRadius = smoothingRadius * smoothingRadius;
     int neighbourCount = 0;
@@ -394,7 +423,7 @@ void CalculatePressureForce(uint3 id : SV_DispatchThreadID)
             if (neighbourKey != key) break;
 
             // Skip if looking at self
-            if (neighbourIndex == id.x) continue;
+            if (neighbourIndex == selfIndex) continue;
 
             float3 neighbourPos = PredictedPositions[neighbourIndex];
             // Different cells can share a hash key; visit each sample only in its actual cell.
@@ -462,20 +491,42 @@ void CalculatePressureForce(uint3 id : SV_DispatchThreadID)
     //float3 acceleration = acceleration / particleMass; One particleMass is omitted from the acceleration calculation to skip this step - technically
     // the acceleration value is already acceleration
     float3 velocityNew = velocity + acceleration * deltaTime;
-    Velocities[id.x] = velocityNew;
+    Velocities[selfIndex] = velocityNew;
 
     // Quick test -- apply some drag to airborne fluid particles
     if (neighbourCount < 8)
     {
-        Velocities[id.x] -= Velocities[id.x] * deltaTime * 0.75;
+        Velocities[selfIndex] -= Velocities[selfIndex] * deltaTime * 0.75;
     }
 
+    // Carries weightedVelocityDifference to the SpawnFoamParticles kernel below (reusing the Debug buffer,
+    // which is otherwise unused, rather than adding a dedicated buffer) - split out purely to keep this
+    // kernel's UAV count within the 8 supported on D3D11.0 (see SpawnFoamParticles for why).
+    Debug[selfIndex].x = weightedVelocityDifference;
+}
+
+// Split out of CalculatePressureForce (which already computes weightedVelocityDifference and this step's new
+// velocity) purely so that kernel's UAV count - PredictedPositions, Densities, Velocities, ParticleTypes,
+// FluidIndices, SpatialKeys, SpatialOffsets, Debug - stays within the 8 UAVs supported on D3D11.0 (adding
+// WhiteParticles + WhiteParticleCounters there as well would push it to 10). Must run after
+// CalculatePressureForce has written this step's velocity and weightedVelocityDifference (via Debug).
+[numthreads(ThreadGroupSize, 1, 1)]
+void SpawnFoamParticles(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= numFluidParticles)
+        return;
+    if (id.x == 0) WhiteParticleCounters[1] = 0; // Reset survivor counter
+
+    uint selfIndex = FluidIndices[id.x];
+    float3 pos = PredictedPositions[selfIndex];
+    float3 velocityNew = Velocities[selfIndex];
+    float weightedVelocityDifference = Debug[selfIndex].x;
 
     // ---- Handle spawning of white particles from the current fluid particle ----
     uint rngState = dot(asuint(float4(pos, simTime)), uint4(19349669, 83492837, 73856131, 4785773));
 
     float trappedAirFactor = trappedAirParams[0] * Remap01(weightedVelocityDifference, trappedAirParams[1], trappedAirParams[2]);
-    float kineticEnergyFactor = Remap01(dot(velocity, velocity), kineticEnergyParams[0], kineticEnergyParams[1]);
+    float kineticEnergyFactor = Remap01(dot(velocityNew, velocityNew), kineticEnergyParams[0], kineticEnergyParams[1]);
     float particleSpawnFactor = trappedAirFactor * kineticEnergyFactor * deltaTime;
 
     // Determine number of white particles to spawn. For example if the spawn factor is 3.7
@@ -483,10 +534,6 @@ void CalculatePressureForce(uint3 id : SV_DispatchThreadID)
     int particleSpawnCount = floor(particleSpawnFactor);
     float fractionalSpawnRemainder = particleSpawnFactor - particleSpawnCount;
     if (RandomValue(rngState) < fractionalSpawnRemainder) particleSpawnCount += 1;
-
-    //uint targ = NextRandom(rngState) % 4096;
-
-    //InterlockedAdd(WhiteParticleCounters[targ], 1);
 
     if (particleSpawnCount > 0)
     {
@@ -525,17 +572,16 @@ void CalculatePressureForce(uint3 id : SV_DispatchThreadID)
 [numthreads(ThreadGroupSize, 1, 1)]
 void CalculateViscosity(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= numParticles)
-        return;
-    if (IsBoundary(id.x))
+    if (id.x >= numFluidParticles)
         return;
 
-    float3 pos = PredictedPositions[id.x];
+    uint selfIndex = FluidIndices[id.x];
+    float3 pos = PredictedPositions[selfIndex];
     int3 originCell = GetCell3D(pos, smoothingRadius);
     float sqrRadius = smoothingRadius * smoothingRadius;
 
     float3 viscosityForce = 0;
-    float3 velocity = Velocities[id.x];
+    float3 velocity = Velocities[selfIndex];
 
     // Neighbour search
     for (int i = 0; i < 27; i++)
@@ -557,7 +603,7 @@ void CalculateViscosity(uint3 id : SV_DispatchThreadID)
 
 
             // Skip if looking at self or at a fixed boundary sample
-            if (neighbourIndex == id.x || IsBoundary(neighbourIndex))
+            if (neighbourIndex == selfIndex || IsBoundary(neighbourIndex))
                 continue;
 
             float3 neighbourPos = PredictedPositions[neighbourIndex];
@@ -577,18 +623,17 @@ void CalculateViscosity(uint3 id : SV_DispatchThreadID)
             viscosityForce += (neighbourVelocity - velocity) * LaplacianViscosityKernel(dst, smoothingRadius) / densityNeighbour;
         }
     }
-    Velocities[id.x] += viscosityForce * viscosityStrength * deltaTime; // omit particle mass here and in the viscosity force calculation as it cancels out
+    Velocities[selfIndex] += viscosityForce * viscosityStrength * deltaTime; // omit particle mass here and in the viscosity force calculation as it cancels out
 }
 
 [numthreads(ThreadGroupSize, 1, 1)]
 void UpdatePositions(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= numParticles)
-        return;
-    if (IsBoundary(id.x))
+    if (id.x >= numFluidParticles)
         return;
 
-    float3 vel = Velocities[id.x];
+    uint selfIndex = FluidIndices[id.x];
+    float3 vel = Velocities[selfIndex];
 
     // Bound speed so that a force spike (e.g. from boundary tunnelling) cannot
     // diverge to Inf/NaN over subsequent steps. maxSpeed <= 0 means the clamp is disabled.
@@ -598,7 +643,7 @@ void UpdatePositions(uint3 id : SV_DispatchThreadID)
         vel *= maxSpeed / speed;
     }
 
-    float3 pos = Positions[id.x];
+    float3 pos = Positions[selfIndex];
     pos += vel * deltaTime;
 
     // Last-resort hard backstop against the domain box: the soft boundary-particle repulsion is the primary
@@ -607,8 +652,8 @@ void UpdatePositions(uint3 id : SV_DispatchThreadID)
     ResolveCollisions(pos, vel, hardBoundaryCollisionDamping);
 
     // Write results
-    Positions[id.x] = pos;
-    Velocities[id.x] = vel;
+    Positions[selfIndex] = pos;
+    Velocities[selfIndex] = vel;
 }
 
 [numthreads(8, 8, 8)]
@@ -761,12 +806,11 @@ void InitializeParticleTypes(uint3 id : SV_DispatchThreadID)
 [numthreads(ThreadGroupSize, 1, 1)]
 void CalculateSurfaceNormals(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= numParticles)
-        return;
-    if (IsBoundary(id.x))
+    if (id.x >= numFluidParticles)
         return;
 
-    float3 pos = PredictedPositions[id.x];
+    uint selfIndex = FluidIndices[id.x];
+    float3 pos = PredictedPositions[selfIndex];
     int3 originCell = GetCell3D(pos, smoothingRadius);
     float sqrRadius = smoothingRadius * smoothingRadius;
 
@@ -791,7 +835,7 @@ void CalculateSurfaceNormals(uint3 id : SV_DispatchThreadID)
                 break;
 
             // Skip if looking at self or at a fixed boundary sample
-            if (neighbourIndex == id.x || IsBoundary(neighbourIndex))
+            if (neighbourIndex == selfIndex || IsBoundary(neighbourIndex))
                 continue;
 
             float3 neighbourPos = PredictedPositions[neighbourIndex];
@@ -814,7 +858,7 @@ void CalculateSurfaceNormals(uint3 id : SV_DispatchThreadID)
     }
 
     // particleMass and smoothingRadius are uniform per-particle constants, so factor them out of the sum once
-    SurfaceNormals[id.x] = normal * (particleMass * smoothingRadius);
+    SurfaceNormals[selfIndex] = normal * (particleMass * smoothingRadius);
 }
 
 // Akinci et al, 2012 surface tension: eq 123 (cohesion), eq 126 (curvature), eq 127 (combined, scaled
@@ -823,17 +867,16 @@ void CalculateSurfaceNormals(uint3 id : SV_DispatchThreadID)
 [numthreads(ThreadGroupSize, 1, 1)]
 void CalculateSurfaceTension(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= numParticles)
-        return;
-    if (IsBoundary(id.x))
+    if (id.x >= numFluidParticles)
         return;
 
-    float3 pos = PredictedPositions[id.x];
+    uint selfIndex = FluidIndices[id.x];
+    float3 pos = PredictedPositions[selfIndex];
     int3 originCell = GetCell3D(pos, smoothingRadius);
     float sqrRadius = smoothingRadius * smoothingRadius;
 
-    float density = Densities[id.x][0];
-    float3 normal = SurfaceNormals[id.x];
+    float density = Densities[selfIndex][0];
+    float3 normal = SurfaceNormals[selfIndex];
     float3 acceleration = 0;
 
     // Neighbour search
@@ -855,7 +898,7 @@ void CalculateSurfaceTension(uint3 id : SV_DispatchThreadID)
                 break;
 
             // Skip if looking at self or at a fixed boundary sample
-            if (neighbourIndex == id.x || IsBoundary(neighbourIndex))
+            if (neighbourIndex == selfIndex || IsBoundary(neighbourIndex))
                 continue;
 
             float3 neighbourPos = PredictedPositions[neighbourIndex];
@@ -885,7 +928,7 @@ void CalculateSurfaceTension(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    Velocities[id.x] += acceleration * cohesionStrength * deltaTime;
+    Velocities[selfIndex] += acceleration * cohesionStrength * deltaTime;
 }
 
 // Monaghan, 1992 vorticity estimator (eq 15): omega_i = sum_j v_ij x grad_pj W(p_i-p_j,h), where v_ij = v_j - v_i.
@@ -895,16 +938,12 @@ void CalculateSurfaceTension(uint3 id : SV_DispatchThreadID)
 [numthreads(ThreadGroupSize, 1, 1)]
 void CalculateVorticity(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= numParticles)
+    if (id.x >= numFluidParticles)
         return;
-    if (IsBoundary(id.x))
-    {
-        Vorticity[id.x] = 0;
-        return;
-    }
 
-    float3 pos = PredictedPositions[id.x];
-    float3 velocity = Velocities[id.x];
+    uint selfIndex = FluidIndices[id.x];
+    float3 pos = PredictedPositions[selfIndex];
+    float3 velocity = Velocities[selfIndex];
     int3 originCell = GetCell3D(pos, smoothingRadius);
     float sqrRadius = smoothingRadius * smoothingRadius;
 
@@ -929,7 +968,7 @@ void CalculateVorticity(uint3 id : SV_DispatchThreadID)
                 break;
 
             // Skip if looking at self or at a fixed boundary sample
-            if (neighbourIndex == id.x || IsBoundary(neighbourIndex))
+            if (neighbourIndex == selfIndex || IsBoundary(neighbourIndex))
                 continue;
 
             float3 neighbourPos = PredictedPositions[neighbourIndex];
@@ -952,7 +991,7 @@ void CalculateVorticity(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    Vorticity[id.x] = vorticity;
+    Vorticity[selfIndex] = vorticity;
 }
 
 // Vorticity confinement corrective force (eq 16): f_vorticity = epsilon * (N x omega_i), where N = eta / |eta| and
@@ -963,15 +1002,14 @@ void CalculateVorticity(uint3 id : SV_DispatchThreadID)
 [numthreads(ThreadGroupSize, 1, 1)]
 void CalculateVorticityConfinement(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= numParticles)
-        return;
-    if (IsBoundary(id.x))
+    if (id.x >= numFluidParticles)
         return;
     if (vorticityStrength == 0)
         return;
 
-    float3 pos = PredictedPositions[id.x];
-    float3 omega = Vorticity[id.x];
+    uint selfIndex = FluidIndices[id.x];
+    float3 pos = PredictedPositions[selfIndex];
+    float3 omega = Vorticity[selfIndex];
     int3 originCell = GetCell3D(pos, smoothingRadius);
     float sqrRadius = smoothingRadius * smoothingRadius;
 
@@ -996,7 +1034,7 @@ void CalculateVorticityConfinement(uint3 id : SV_DispatchThreadID)
                 break;
 
             // Skip if looking at self or at a fixed boundary sample
-            if (neighbourIndex == id.x || IsBoundary(neighbourIndex))
+            if (neighbourIndex == selfIndex || IsBoundary(neighbourIndex))
                 continue;
 
             float3 neighbourPos = PredictedPositions[neighbourIndex];
@@ -1026,7 +1064,7 @@ void CalculateVorticityConfinement(uint3 id : SV_DispatchThreadID)
     if (etaLength > 1e-6)
     {
         float3 N = eta / etaLength;
-        Velocities[id.x] += vorticityStrength * cross(N, omega) * deltaTime;
+        Velocities[selfIndex] += vorticityStrength * cross(N, omega) * deltaTime;
     }
 }
 
@@ -1037,15 +1075,14 @@ void CalculateVorticityConfinement(uint3 id : SV_DispatchThreadID)
 [numthreads(ThreadGroupSize, 1, 1)]
 void ApplyXSPHViscosity(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= numParticles)
-        return;
-    if (IsBoundary(id.x))
+    if (id.x >= numFluidParticles)
         return;
     if (xsphStrength == 0)
         return;
 
-    float3 pos = PredictedPositions[id.x];
-    float3 velocity = Velocities[id.x];
+    uint selfIndex = FluidIndices[id.x];
+    float3 pos = PredictedPositions[selfIndex];
+    float3 velocity = Velocities[selfIndex];
     int3 originCell = GetCell3D(pos, smoothingRadius);
     float sqrRadius = smoothingRadius * smoothingRadius;
 
@@ -1070,7 +1107,7 @@ void ApplyXSPHViscosity(uint3 id : SV_DispatchThreadID)
                 break;
 
             // Skip if looking at self or at a fixed boundary sample
-            if (neighbourIndex == id.x || IsBoundary(neighbourIndex))
+            if (neighbourIndex == selfIndex || IsBoundary(neighbourIndex))
                 continue;
 
             float3 neighbourPos = PredictedPositions[neighbourIndex];
@@ -1091,5 +1128,22 @@ void ApplyXSPHViscosity(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    Velocities[id.x] = velocity + xsphStrength * velocitySmoothing;
+    Velocities[selfIndex] = velocity + xsphStrength * velocitySmoothing;
+}
+
+// Single-pass parallel max-reduction of fluid particle speed, used to drive adaptive CFL substepping from the
+// C# side (see FluidSim.cs). Squared speed is always non-negative, and for non-negative floats the IEEE-754 bit
+// pattern order matches numeric order, so reinterpreting as uint and using InterlockedMax gives a correct
+// reduction without a second pass or groupshared memory. MaxSpeedSqr[0] must be cleared to 0 by the caller before
+// dispatching this kernel (accumulates across every substep since the last clear, to catch mid-frame spikes that
+// later forces partially damp).
+[numthreads(ThreadGroupSize, 1, 1)]
+void CalculateMaxVelocity(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= numFluidParticles)
+        return;
+
+    uint selfIndex = FluidIndices[id.x];
+    float speedSqr = dot(Velocities[selfIndex], Velocities[selfIndex]);
+    InterlockedMax(MaxSpeedSqr[0], asuint(speedSqr));
 }

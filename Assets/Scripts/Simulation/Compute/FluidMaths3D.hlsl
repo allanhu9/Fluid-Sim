@@ -4,6 +4,10 @@ const float K_SpikyPow2;
 const float K_SpikyPow3;
 const float K_SpikyPow2Grad;
 const float K_SpikyPow3Grad;
+const float K_Poly6;
+const float K_LaplacianViscosity;
+const float K_Cohesion;
+const float K_CohesionOffset; // Precomputed pow(radius, 6) / 64 term used in CohesionKernel's second branch
 
 float LinearKernel(float dst, float radius)
 {
@@ -19,9 +23,8 @@ float SmoothingKernelPoly6(float dst, float radius)
 {
 	if (dst < radius)
 	{
-		float scale = 315 / (64 * PI * pow(abs(radius), 9));
 		float v = radius * radius - dst * dst;
-		return v * v * v * scale;
+		return v * v * v * K_Poly6;
 	}
 	return 0;
 }
@@ -47,24 +50,22 @@ float ViscosityKernel(float dst, float radius)
 // Muller et al, 2003 Laplacian of viscosity kernel
 float LaplacianViscosityKernel(float dst, float radius)
 {
-    float scale = 45/(PI * pow(abs(radius), 6));
-    return scale * (radius - dst);
+    return K_LaplacianViscosity * (radius - dst);
 }
 
 // Akinci et al, 2012 Cohesion kernel for surface tension. Support radius is split in two so that
 // the kernel can turn negative (repulsive) at close range, preventing particle clustering.
 float CohesionKernel(float dst, float radius)
 {
-    float scale = 32 / (PI * pow(abs(radius), 9));
     if (2 * dst > radius && dst <= radius)
     {
         float v = (radius - dst) * (radius - dst) * (radius - dst) * dst * dst * dst;
-        return v * scale;
+        return v * K_Cohesion;
     }
     if (dst > 0 && 2 * dst <= radius)
     {
-        float v = 2 * (radius - dst) * (radius - dst) * (radius - dst) * dst * dst * dst - pow(abs(radius), 6) / 64;
-        return v * scale;
+        float v = 2 * (radius - dst) * (radius - dst) * (radius - dst) * dst * dst * dst - K_CohesionOffset;
+        return v * K_Cohesion;
     }
 
     return 0;

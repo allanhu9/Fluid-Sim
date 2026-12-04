@@ -21,6 +21,14 @@ namespace Seb.Helpers
 		public const GraphicsFormat defaultGraphicsFormat = GraphicsFormat.R32G32B32A32_SFloat;
 		static readonly uint[] argsBufferArray = new uint[5];
 
+		// [numthreads(x,y,z)] is fixed at shader-compile time, so a kernel's thread group sizes never change
+		// for the lifetime of a given ComputeShader instance. Caching avoids a native interop call
+		// (GetKernelThreadGroupSizes) on every single Dispatch, which otherwise re-queries the same constant
+		// value dozens of times per frame in hot loops like FluidSim's per-substep kernel dispatches.
+		// Keyed by instance ID (not the ComputeShader reference itself) so the cache can't keep a destroyed
+		// shader instance alive.
+		static readonly Dictionary<(int instanceId, int kernelIndex), Vector3Int> threadGroupSizeCache = new();
+
 		public static void Dispatch(ComputeShader cs, Vector3Int numIterations, int kernelIndex = 0)
 		{
 			Dispatch(cs, numIterations.x, numIterations.y, numIterations.z, kernelIndex);
@@ -211,9 +219,15 @@ namespace Seb.Helpers
 
 		public static Vector3Int GetThreadGroupSizes(ComputeShader compute, int kernelIndex = 0)
 		{
-			uint x, y, z;
-			compute.GetKernelThreadGroupSizes(kernelIndex, out x, out y, out z);
-			return new Vector3Int((int)x, (int)y, (int)z);
+			var key = (compute.GetInstanceID(), kernelIndex);
+			if (!threadGroupSizeCache.TryGetValue(key, out Vector3Int sizes))
+			{
+				compute.GetKernelThreadGroupSizes(kernelIndex, out uint x, out uint y, out uint z);
+				sizes = new Vector3Int((int)x, (int)y, (int)z);
+				threadGroupSizeCache[key] = sizes;
+			}
+
+			return sizes;
 		}
 
 		// ------ Texture Helpers ------
